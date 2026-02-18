@@ -1124,6 +1124,69 @@ function setupFormHandlers() {
     });
 }
 
+/**
+ * Экспорт таблицы статусов в CSV (открывается в Excel)
+ */
+function exportToExcel() {
+    if (!appState.currentUser || appState.currentUser.role !== ROLES.ADMIN) {
+        alert('Доступно только для администратора');
+        return;
+    }
+
+    const today = new Date();
+    const tomorrow = new Date(today);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+
+    // Собираем строки для экспорта
+    const rows = [];
+    rows.push(['ID', 'Сотрудник', 'Должность', 'Сегодня (тип)', 'Сегодня (время)', 'Завтра (тип)', 'Завтра (время)', 'Статус']);
+
+    const employees = appState.users.filter(u => u.role === ROLES.EMPLOYEE);
+    employees.forEach(emp => {
+        const todayEntry = getEntryForDate(emp.id, today);
+        const tomorrowEntry = getEntryForDate(emp.id, tomorrow);
+
+        const todayType = todayEntry ? getEntryTypeLabel(todayEntry.type) : '';
+        const todayTime = todayEntry && todayEntry.time ? todayEntry.time : '';
+        const tomorrowType = tomorrowEntry ? getEntryTypeLabel(tomorrowEntry.type) : '';
+        const tomorrowTime = tomorrowEntry && tomorrowEntry.time ? tomorrowEntry.time : '';
+        const status = todayEntry ? getEntryTypeLabel(todayEntry.type) : '';
+
+        rows.push([emp.id, emp.fullName, emp.position || '', todayType, todayTime, tomorrowType, tomorrowTime, status]);
+    });
+
+    const filename = `status_export_${formatDateISO(today)}.xlsx`;
+
+    // Если доступна библиотека XLSX (SheetJS) — создаём реальный .xlsx
+    if (typeof XLSX !== 'undefined') {
+        try {
+            const ws = XLSX.utils.aoa_to_sheet(rows);
+            // Подсказка ширин колонок
+            ws['!cols'] = [{ wch: 12 }, { wch: 28 }, { wch: 18 }, { wch: 20 }, { wch: 12 }, { wch: 20 }, { wch: 12 }, { wch: 14 }];
+            const wb = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(wb, ws, 'Статус');
+            XLSX.writeFile(wb, filename);
+            return;
+        } catch (err) {
+            console.error('XLSX export error:', err);
+            // fallthrough to CSV fallback
+        }
+    }
+
+    // Fallback: CSV с BOM (для Excel)
+    const csv = rows.map(r => r.map(c => '"' + String(c).replace(/"/g, '""') + '"').join(';')).join('\r\n');
+    const blob = new Blob(["\uFEFF", csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename.replace('.xlsx', '.csv');
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+}
+
+
 // ============================================
 // ГЛОБАЛЬНЫЕ ФУНКЦИИ (для onclick в HTML)
 // ============================================
@@ -1141,3 +1204,116 @@ window.deleteCurrentEmployee = deleteCurrentEmployee;
 window.deleteEmployee = deleteEmployee;
 window.resetEmployeePassword = resetEmployeePassword;
 window.selectEmployee = selectEmployee;
+window.exportToExcel = exportToExcel;
+/**
+ * Экспорт отчета за месяц: матрица по сотрудникам + лист с записями
+ * Формат ввода: YYYY-MM (по умолчанию месяц в appState.currentDate)
+ */
+function exportMonthReport() {
+    if (!appState.currentUser || appState.currentUser.role !== ROLES.ADMIN) {
+        alert('Доступно только для администратора');
+        return;
+    }
+
+    const defaultMonth = `${appState.currentDate.getFullYear()}-${String(appState.currentDate.getMonth() + 1).padStart(2, '0')}`;
+    const input = prompt('Введите месяц для отчета в формате YYYY-MM (например 2026-02):', defaultMonth);
+    if (!input) return;
+
+    const parts = input.split('-');
+    if (parts.length !== 2) { alert('Неверный формат. Используйте YYYY-MM'); return; }
+    const year = parseInt(parts[0], 10);
+    const month = parseInt(parts[1], 10); // 1-12
+    if (isNaN(year) || isNaN(month) || month < 1 || month > 12) { alert('Неверный год или месяц'); return; }
+
+    const daysInMonth = new Date(year, month, 0).getDate();
+
+    const header = ['ID', 'Сотрудник', 'Должность'];
+    for (let d = 1; d <= daysInMonth; d++) header.push(String(d));
+    header.push('Работа', 'Отпуск', 'Больничный', 'Командировка');
+
+    const employees = appState.users.filter(u => u.role === ROLES.EMPLOYEE);
+    const rows = [];
+
+    // Собираем лист записей за месяц
+    const entriesList = [];
+
+    employees.forEach(emp => {
+        const row = [emp.id, emp.fullName, emp.position || ''];
+        let counts = { work: 0, vacation: 0, sick: 0, business: 0 };
+
+        for (let d = 1; d <= daysInMonth; d++) {
+            const dayStr = String(d).padStart(2, '0');
+            const dateStr = `${year}-${String(month).padStart(2,'0')}-${dayStr}`;
+            const entry = appState.entries.find(e => e.employeeId === emp.id && e.date === dateStr);
+            if (entry) {
+                const label = ENTRY_TYPES[entry.type.toUpperCase()]?.label || entry.type;
+                row.push(label);
+                if (counts.hasOwnProperty(entry.type)) counts[entry.type]++;
+
+                // Добавляем в подробный лист
+                entriesList.push({
+                    Date: dateStr,
+                    EmployeeID: emp.id,
+                    Employee: emp.fullName,
+                    Type: label,
+                    Time: entry.time || '',
+                    Description: entry.description || ''
+                });
+            } else {
+                row.push('');
+            }
+        }
+
+        row.push(counts.work, counts.vacation, counts.sick, counts.business);
+        rows.push(row);
+    });
+
+    const filename = `monthly_report_${year}-${String(month).padStart(2,'0')}.xlsx`;
+
+    if (typeof XLSX !== 'undefined') {
+        try {
+            const wb = XLSX.utils.book_new();
+            const ws1 = XLSX.utils.aoa_to_sheet([header, ...rows]);
+            // Установим ширины
+            ws1['!cols'] = [{ wch: 12 }, { wch: 28 }, { wch: 18 }];
+            for (let i = 0; i < daysInMonth; i++) ws1['!cols'].push({ wch: 6 });
+            ws1['!cols'].push({ wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 12 });
+
+            XLSX.utils.book_append_sheet(wb, ws1, 'Матрица');
+
+            // Подробный лист записей
+            const ws2 = XLSX.utils.json_to_sheet(entriesList);
+            ws2['!cols'] = [{ wch: 12 }, { wch: 12 }, { wch: 28 }, { wch: 12 }, { wch: 8 }, { wch: 40 }];
+            XLSX.utils.book_append_sheet(wb, ws2, 'Записи');
+
+            XLSX.writeFile(wb, filename);
+            alert('Отчет сформирован: ' + filename);
+            return;
+        } catch (err) {
+            console.error('Error creating XLSX:', err);
+            alert('Ошибка при создании XLSX, будет выполнен экспорт в CSV');
+        }
+    }
+
+    // fallback: экспортировать лист записей в CSV
+    if (entriesList.length === 0) {
+        alert('Нет записей за выбранный месяц');
+        return;
+    }
+
+    const csvRows = [[ 'Date', 'EmployeeID', 'Employee', 'Type', 'Time', 'Description' ]];
+    entriesList.forEach(e => csvRows.push([e.Date, e.EmployeeID, e.Employee, e.Type, e.Time, e.Description]));
+
+    const csv = csvRows.map(r => r.map(c => '"' + String(c).replace(/"/g, '""') + '"').join(';')).join('\r\n');
+    const blob = new Blob(["\uFEFF", csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename.replace('.xlsx', '.csv');
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+}
+
+window.exportMonthReport = exportMonthReport;
